@@ -1,0 +1,423 @@
+-- CHROMEX PACKET LAGGER
+-- Black Hub Packet Logic + CFrame Walk
+
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local HttpService       = game:GetService("HttpService")
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local plr = Players.LocalPlayer
+local plrGui = plr:WaitForChild("PlayerGui")
+
+-- ══════════════════════════════════════════════════════════════════════
+-- CONFIG & SAVE
+-- ══════════════════════════════════════════════════════════════════════
+local CONFIG_FILE = "Chromex_Config.json"
+
+local DEFAULT_CFG = {
+    power         = 13500,
+    interval      = 0.01,
+    keybindKb     = "ButtonY",
+    keybindGp     = "ButtonY",
+    walkArmed     = false,
+    walkStuds     = 5,
+    walkDelay     = 0.1,
+    walkSpeed     = 1,
+}
+
+local cfg = {
+    power         = DEFAULT_CFG.power,
+    interval      = DEFAULT_CFG.interval,
+    keybindKb     = DEFAULT_CFG.keybindKb,
+    keybindGp     = DEFAULT_CFG.keybindGp,
+    walkArmed     = DEFAULT_CFG.walkArmed,
+    walkStuds     = DEFAULT_CFG.walkStuds,
+    walkDelay     = DEFAULT_CFG.walkDelay,
+    walkSpeed     = DEFAULT_CFG.walkSpeed,
+}
+
+local function resolveKb(name)
+    if not name or name == "" or name == "None" then return nil end
+    local ok, val = pcall(function() return Enum.KeyCode[name] end)
+    return (ok and val) or nil
+end
+
+local function saveConfig()
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(cfg) end)
+    if ok and encoded and writefile then pcall(writefile, CONFIG_FILE, encoded) end
+end
+
+local function loadConfig()
+    if not (isfile and readfile and isfile(CONFIG_FILE)) then return end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if not ok or type(data) ~= "table" then return end
+
+    for k, v in pairs(DEFAULT_CFG) do
+        if data[k] ~= nil then cfg[k] = data[k] end
+    end
+end
+
+loadConfig()
+
+local active, listeningFor, Event = false, nil, nil
+local lagThread, walkThread, lagging = nil, nil, false
+
+-- ══════════════════════════════════════════════════════════════════════
+-- BLACK HUB PACKET LOGIC (Untouched)
+-- ══════════════════════════════════════════════════════════════════════
+do
+    local ok, net = pcall(function()
+        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+        return pkgs and pkgs:WaitForChild("Net", 5)
+    end)
+    if ok and net then Event = net:GetChildren()[6] end
+end
+
+local function startLag()
+    if lagging or not Event then return end
+    lagging = true
+    local n = math.clamp(math.floor(tonumber(cfg.power) or 13500), 1, 100000)
+    local payload = table.create(n, function() end)
+    lagThread = task.spawn(function()
+        while lagging do
+            for _ = 1, 3 do pcall(function() Event:FireServer(payload) end) end
+            task.wait(cfg.interval)
+        end
+    end)
+end
+
+local function stopLag()
+    lagging = false
+    if lagThread then pcall(task.cancel, lagThread) lagThread = nil end
+end
+
+-- ══════════════════════════════════════════════════════════════════════
+-- CFRAME WALK LOGIC
+-- ══════════════════════════════════════════════════════════════════════
+local function syncWalk()
+    if walkThread then pcall(task.cancel, walkThread) walkThread = nil end
+    if not (active and cfg.walkArmed) then return end
+    walkThread = task.spawn(function()
+        while active and cfg.walkArmed do
+            local ch = plr.Character
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            if hrp and hum then
+                local d = hum.MoveDirection
+                if d.Magnitude > 0.1 then 
+                    pcall(function() hrp.CFrame = hrp.CFrame + d * cfg.walkStuds end) 
+                end
+            end
+            task.wait(cfg.walkDelay)
+        end
+    end)
+end
+
+-- ══════════════════════════════════════════════════════════════════════
+-- THEME (Glossy Black, Soft Grey Corners)
+-- ══════════════════════════════════════════════════════════════════════
+local C = {
+    bg      = Color3.fromRGB(12, 12, 12),       
+    panel   = Color3.fromRGB(8, 8, 8),       
+    card    = Color3.fromRGB(22, 22, 22),    
+    glow    = Color3.fromRGB(200, 200, 200), 
+    white   = Color3.fromRGB(255, 255, 255),
+    dim     = Color3.fromRGB(160, 160, 160),
+    green   = Color3.fromRGB(100, 255, 100),
+    red     = Color3.fromRGB(255, 60, 60),
+    waiting = Color3.fromRGB(255, 190, 50),
+    inputBg = Color3.fromRGB(12, 12, 12),    
+}
+
+local T = { bg=0.05, panel=0.05, card=0.1, header=0.05, inputBg=0.05 }
+
+for _, kid in pairs(plrGui:GetChildren()) do
+    if kid.Name == "ChromexGui" then kid:Destroy() end
+end
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "ChromexGui"; screen.ResetOnSpawn = false; screen.DisplayOrder = 15; screen.Parent = plrGui
+
+local function tw(obj, props, t)
+    TweenService:Create(obj, TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+local function makeDraggable(frame)
+    local dragging, dragStart, startPos
+    frame.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, i.Position, frame.Position
+            i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    frame.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local function isGamepad(kc)
+    local n = kc.Name
+    return n:sub(1,6)=="Button" or n:sub(1,10)=="Thumbstick" or n:sub(1,4)=="DPad" or n=="ButtonSelect" or n=="ButtonStart"
+end
+
+local BLACKLISTED = { [Enum.KeyCode.Escape]=true, [Enum.KeyCode.LeftControl]=true, [Enum.KeyCode.Unknown]=true }
+
+-- ══════════════════════════════════════════════════════════════════════
+-- MAIN WINDOW (Untouched)
+-- ══════════════════════════════════════════════════════════════════════
+local MAIN_W, MAIN_H = 240, 120
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, MAIN_W, 0, MAIN_H); mainFrame.Position = UDim2.new(0.5, -MAIN_W/2, 0.5, -MAIN_H/2)
+mainFrame.BackgroundColor3 = C.bg; mainFrame.BackgroundTransparency = T.bg; mainFrame.BorderSizePixel = 0; mainFrame.Active = true; mainFrame.Parent = screen
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 10)
+
+local mainGrad = Instance.new("UIGradient", mainFrame)
+mainGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(25, 25, 25)), ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 0)) })
+mainGrad.Rotation = 135
+
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = C.glow; mainStroke.Thickness = 1.2; mainStroke.Transparency = 0
+makeDraggable(mainFrame)
+
+local header = Instance.new("Frame", mainFrame)
+header.Size = UDim2.new(1,0,0,45); header.BackgroundTransparency = 1; header.BorderSizePixel = 0; header.ZIndex = 2
+
+local titleLbl = Instance.new("TextLabel", header)
+titleLbl.Size = UDim2.new(0, 170, 0, 20); titleLbl.Position = UDim2.new(0, 12, 0, 12); titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "CHROMEX PACKET LAGGER"; titleLbl.TextColor3 = C.white; titleLbl.Font = Enum.Font.GothamBlack; titleLbl.TextSize = 12; titleLbl.TextXAlignment = Enum.TextXAlignment.Left; titleLbl.ZIndex = 3
+
+local statusPill = Instance.new("Frame", header)
+statusPill.Size = UDim2.new(0, 48, 0, 20); statusPill.Position = UDim2.new(0, 152, 0, 12); statusPill.BackgroundColor3 = C.card; statusPill.BackgroundTransparency = 0.4; statusPill.BorderSizePixel = 0; statusPill.ZIndex = 4
+Instance.new("UICorner", statusPill).CornerRadius = UDim.new(1,0)
+
+local statusLbl = Instance.new("TextLabel", statusPill)
+statusLbl.Size = UDim2.new(1,0,1,0); statusLbl.BackgroundTransparency = 1
+statusLbl.Text = "OFF"; statusLbl.TextColor3 = C.red; statusLbl.Font = Enum.Font.GothamBold; statusLbl.TextSize = 11; statusLbl.ZIndex = 5
+
+-- Slightly larger gear button to make sure it's easy to click
+local settingsBtn = Instance.new("TextButton", header)
+settingsBtn.Size = UDim2.new(0, 28, 0, 28); settingsBtn.Position = UDim2.new(1, -38, 0, 8); settingsBtn.BackgroundColor3 = C.card; settingsBtn.BackgroundTransparency = 0.1; settingsBtn.BorderSizePixel = 0; settingsBtn.AutoButtonColor = false
+settingsBtn.Text = "⚙"; settingsBtn.TextColor3 = C.dim; settingsBtn.Font = Enum.Font.GothamBold; settingsBtn.TextSize = 16; settingsBtn.ZIndex = 23
+Instance.new("UICorner", settingsBtn).CornerRadius = UDim.new(0, 5)
+
+local activateBtn = Instance.new("TextButton", mainFrame)
+activateBtn.Size = UDim2.new(1, -30, 0, 50); activateBtn.Position = UDim2.new(0, 15, 0.5, -18); activateBtn.BackgroundColor3 = C.card; activateBtn.BackgroundTransparency = 1; activateBtn.BorderSizePixel = 0; activateBtn.AutoButtonColor = false; activateBtn.Text = ""; activateBtn.ZIndex = 3
+Instance.new("UICorner", activateBtn).CornerRadius = UDim.new(0, 8)
+
+local btnGrad = Instance.new("UIGradient", activateBtn)
+btnGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(70, 70, 70)), ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 30, 30)) })
+btnGrad.Rotation = 135
+
+local activateLbl = Instance.new("TextLabel", activateBtn)
+activateLbl.Size = UDim2.new(1,0,1,0); activateLbl.BackgroundTransparency = 1
+activateLbl.Text = "ACTIVATE"; activateLbl.TextColor3 = C.white; activateLbl.Font = Enum.Font.GothamBlack; activateLbl.TextSize = 16; activateLbl.ZIndex = 5
+
+-- ══════════════════════════════════════════════════════════════════════
+-- SETTINGS PANEL (Perfectly compressed inside)
+-- ══════════════════════════════════════════════════════════════════════
+local SET_W, SET_H = 200, 335
+
+local settingsFrame = Instance.new("Frame")
+settingsFrame.Size = UDim2.new(0,SET_W,0,SET_H); settingsFrame.Position = UDim2.new(0.5,-SET_W/2,0.5,60); settingsFrame.BackgroundColor3 = C.panel; settingsFrame.BackgroundTransparency = T.panel
+settingsFrame.BorderSizePixel = 0; settingsFrame.Active = true; settingsFrame.ClipsDescendants = true; settingsFrame.Visible = false; settingsFrame.ZIndex = 20; settingsFrame.Parent = screen
+Instance.new("UICorner", settingsFrame).CornerRadius = UDim.new(0,10)
+
+local setGrad = Instance.new("UIGradient", settingsFrame)
+setGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 18, 18)), ColorSequenceKeypoint.new(1, Color3.fromRGB(0, 0, 0)) })
+setGrad.Rotation = 135
+
+local setStroke = Instance.new("UIStroke", settingsFrame)
+setStroke.Color = C.glow; setStroke.Thickness = 1.2; setStroke.Transparency = 0
+makeDraggable(settingsFrame)
+
+local setHeader = Instance.new("Frame", settingsFrame)
+setHeader.Size = UDim2.new(1,0,0,32); setHeader.BackgroundColor3 = C.card; setHeader.BackgroundTransparency = T.header; setHeader.BorderSizePixel = 0; setHeader.ZIndex = 21
+Instance.new("UICorner", setHeader).CornerRadius = UDim.new(0,10)
+
+local setTitle = Instance.new("TextLabel", setHeader)
+setTitle.Size = UDim2.new(1,-60,1,0); setTitle.Position = UDim2.new(0,10,0,0); setTitle.BackgroundTransparency = 1
+setTitle.Text = "Settings"; setTitle.TextColor3 = C.white; setTitle.Font = Enum.Font.GothamBlack; setTitle.TextSize = 12; setTitle.TextXAlignment = Enum.TextXAlignment.Left; setTitle.ZIndex = 22
+
+local setCloseBtn = Instance.new("TextButton", setHeader)
+setCloseBtn.Size = UDim2.new(0,24,0,24); setCloseBtn.Position = UDim2.new(1,-28,0.5,-12); setCloseBtn.BackgroundColor3 = C.inputBg; setCloseBtn.BackgroundTransparency = T.inputBg; setCloseBtn.BorderSizePixel = 0; setCloseBtn.AutoButtonColor = false
+setCloseBtn.Text = "X"; setCloseBtn.TextColor3 = C.white; setCloseBtn.Font = Enum.Font.GothamBold; setCloseBtn.TextSize = 11; setCloseBtn.ZIndex = 23
+Instance.new("UICorner", setCloseBtn).CornerRadius = UDim.new(0,5)
+
+local function mkInputRow(yPos, labelText, getValue, onConfirm)
+    local row = Instance.new("Frame", settingsFrame)
+    row.Size = UDim2.new(1,-16,0,28); row.Position = UDim2.new(0,8,0,yPos); row.BackgroundColor3 = C.card; row.BackgroundTransparency = T.card; row.BorderSizePixel = 0; row.ZIndex = 21
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0,6)
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size = UDim2.new(0.5,0,1,0); lbl.Position = UDim2.new(0,10,0,0); lbl.BackgroundTransparency = 1
+    lbl.Text = labelText; lbl.TextColor3 = C.white; lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 22
+
+    local box = Instance.new("TextBox", row)
+    box.Size = UDim2.new(0,64,0,20); box.Position = UDim2.new(1,-72,0.5,-10); box.BackgroundColor3 = C.inputBg; box.BackgroundTransparency = T.inputBg; box.BorderSizePixel = 0
+    box.Text = tostring(getValue()); box.TextColor3 = C.white; box.Font = Enum.Font.GothamBold; box.TextSize = 10; box.ClearTextOnFocus = false; box.ZIndex = 23
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0,4)
+
+    box.FocusLost:Connect(function()
+        local n = tonumber(box.Text)
+        if n then onConfirm(n); box.Text = tostring(getValue()); saveConfig() else box.Text = tostring(getValue()) end
+    end)
+    return box
+end
+
+local function mkHeader(yPos, text)
+    local lbl = Instance.new("TextLabel", settingsFrame)
+    lbl.Size = UDim2.new(1,-16,0,12); lbl.Position = UDim2.new(0,10,0,yPos); lbl.BackgroundTransparency = 1
+    lbl.Text = text; lbl.TextColor3 = C.dim; lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 9; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 21
+end
+
+local kbBindBtn, gpBindBtn
+local function updateKbLabels()
+    if kbBindBtn then
+        kbBindBtn.Text = listeningFor == "kb" and "..." or (cfg.keybindKb ~= "" and cfg.keybindKb or "None")
+        kbBindBtn.TextColor3 = listeningFor == "kb" and C.waiting or C.white
+    end
+    if gpBindBtn then
+        gpBindBtn.Text = listeningFor == "gp" and "..." or (cfg.keybindGp ~= "" and cfg.keybindGp or "None")
+        gpBindBtn.TextColor3 = listeningFor == "gp" and C.waiting or C.white
+    end
+end
+
+local function mkKeybindRow(yPos, labelText, which)
+    local row = Instance.new("Frame", settingsFrame)
+    row.Size = UDim2.new(1,-16,0,28); row.Position = UDim2.new(0,8,0,yPos); row.BackgroundColor3 = C.card; row.BackgroundTransparency = T.card; row.BorderSizePixel = 0; row.ZIndex = 21
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0,6)
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size = UDim2.new(0.5,0,1,0); lbl.Position = UDim2.new(0,10,0,0); lbl.BackgroundTransparency = 1
+    lbl.Text = labelText; lbl.TextColor3 = C.white; lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 22
+
+    local bindBtn = Instance.new("TextButton", row)
+    bindBtn.Size = UDim2.new(0,64,0,20); bindBtn.Position = UDim2.new(1,-72,0.5,-10); bindBtn.BackgroundColor3 = C.inputBg; bindBtn.BackgroundTransparency = T.inputBg; bindBtn.BorderSizePixel = 0; bindBtn.AutoButtonColor = false
+    bindBtn.Font = Enum.Font.GothamBold; bindBtn.TextSize = 10; bindBtn.TextColor3 = C.white; bindBtn.ZIndex = 23
+    Instance.new("UICorner", bindBtn).CornerRadius = UDim.new(0,4)
+
+    bindBtn.MouseButton1Click:Connect(function() listeningFor = (listeningFor == which) and nil or which; updateKbLabels() end)
+    if which == "kb" then kbBindBtn = bindBtn else gpBindBtn = bindBtn end
+end
+
+local walkToggleBtn
+local function createWalkToggle(yPos)
+    local toggleBtn = Instance.new("TextButton", settingsFrame)
+    toggleBtn.Size = UDim2.new(1,-16,0,30); toggleBtn.Position = UDim2.new(0,8,0,yPos); toggleBtn.BackgroundColor3 = C.panel; toggleBtn.BackgroundTransparency = 1; toggleBtn.BorderSizePixel = 0; toggleBtn.AutoButtonColor = false
+    toggleBtn.Text = cfg.walkArmed and "WALK ON" or "WALK OFF"; toggleBtn.TextColor3 = cfg.walkArmed and C.green or C.red; toggleBtn.Font = Enum.Font.GothamBlack; toggleBtn.TextSize = 12; toggleBtn.ZIndex = 23
+    toggleBtn.TextYAlignment = Enum.TextYAlignment.Center
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        cfg.walkArmed = not cfg.walkArmed
+        toggleBtn.Text = cfg.walkArmed and "WALK ON" or "WALK OFF"
+        toggleBtn.TextColor3 = cfg.walkArmed and C.green or C.red
+        saveConfig(); syncWalk()
+    end)
+    walkToggleBtn = toggleBtn
+end
+
+-- Build UI Layout (Corrected spacing and fixed Walk Delay bug)
+local Y = 34
+local GAP = 3
+
+local powerBox = mkInputRow(Y, "Power", function() return cfg.power end, function(v) cfg.power = v end)
+Y = Y + 28 + GAP
+
+mkHeader(Y, "KEYBINDS"); Y = Y + 12 + 2
+mkKeybindRow(Y, "Lag Key", "kb"); Y = Y + 28 + GAP
+mkKeybindRow(Y, "Walk Key", "gp"); Y = Y + 28 + GAP
+
+mkHeader(Y, "WALK (option)"); Y = Y + 12 + 2
+
+local modeBtn = Instance.new("TextButton", settingsFrame)
+modeBtn.Size = UDim2.new(1,-16,0,24); modeBtn.Position = UDim2.new(0,8,0,Y); modeBtn.BackgroundColor3 = C.card; modeBtn.BackgroundTransparency = T.card; modeBtn.BorderSizePixel = 0; modeBtn.AutoButtonColor = false
+modeBtn.Text = "Mode: CFrame"; modeBtn.TextColor3 = C.white; modeBtn.Font = Enum.Font.GothamBold; modeBtn.TextSize = 10; modeBtn.ZIndex = 21
+Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0,6)
+Y = Y + 24 + GAP
+
+local studsBox = mkInputRow(Y, "Studs", function() return cfg.walkStuds end, function(v) cfg.walkStuds = v; if active then syncWalk() end end)
+Y = Y + 28 + GAP
+
+local delayBox = mkInputRow(Y, "Walk Delay", function() return cfg.walkDelay end, function(v) cfg.walkDelay = v; if active then syncWalk() end end)
+Y = Y + 28 + GAP
+
+local speedBox = mkInputRow(Y, "Normal Speed", function() return cfg.walkSpeed end, function(v) cfg.walkSpeed = v end)
+Y = Y + 28 + 6 
+
+createWalkToggle(Y)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- UI INTERACTION & TOGGLES
+-- ══════════════════════════════════════════════════════════════════════
+local function flipLag(state)
+    active = state
+    if active then
+        startLag()
+        syncWalk()
+        activateLbl.Text = "DEACTIVATE"
+        activateBtn.BackgroundTransparency = 0.1 
+        statusLbl.Text = "ON"
+        statusLbl.TextColor3 = C.green
+    else
+        stopLag()
+        syncWalk()
+        activateLbl.Text = "ACTIVATE"
+        activateBtn.BackgroundTransparency = 1 
+        statusLbl.Text = "OFF"
+        statusLbl.TextColor3 = C.red
+    end
+end
+
+local settingsOpen = false
+local function openSettings()
+    settingsOpen = true; settingsFrame.Visible = true; settingsFrame.Size = UDim2.new(0,SET_W,0,0)
+    tw(settingsFrame, {Size=UDim2.new(0,SET_W,0,SET_H)}, 0.2)
+    powerBox.Text = tostring(cfg.power); studsBox.Text = tostring(cfg.walkStuds); delayBox.Text = tostring(cfg.walkDelay); speedBox.Text = tostring(cfg.walkSpeed); updateKbLabels()
+end
+local function closeSettings()
+    settingsOpen = false; listeningFor = nil; updateKbLabels()
+    tw(settingsFrame, {Size=UDim2.new(0,SET_W,0,0)}, 0.16); task.delay(0.18, function() settingsFrame.Visible = false end)
+end
+
+settingsBtn.MouseButton1Click:Connect(function() if settingsOpen then closeSettings() else openSettings() end end)
+setCloseBtn.MouseButton1Click:Connect(closeSettings)
+activateBtn.MouseButton1Click:Connect(function() flipLag(not active) end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    local kc = input.KeyCode
+    if kc == Enum.KeyCode.Unknown then return end
+    local isGp, isKb = isGamepad(kc), input.UserInputType == Enum.UserInputType.Keyboard
+
+    if listeningFor then
+        if kc == Enum.KeyCode.Escape then listeningFor = nil updateKbLabels() return end
+        if listeningFor == "kb" and isKb and not BLACKLISTED[kc] then
+            cfg.keybindKb = kc.Name; listeningFor = nil; updateKbLabels(); saveConfig(); return
+        end
+        if listeningFor == "gp" and isGp then
+            cfg.keybindGp = kc.Name; listeningFor = nil; updateKbLabels(); saveConfig(); return
+        end
+        return
+    end
+
+    if processed then return end
+
+    if kc == Enum.KeyCode.LeftControl then
+        mainFrame.Visible = not mainFrame.Visible
+        if not mainFrame.Visible then closeSettings() end
+        return
+    end
+
+    local kbEnum = resolveKb(cfg.keybindKb)
+    local gpEnum = resolveKb(cfg.keybindGp)
+
+    if (kbEnum and kc == kbEnum and isKb) or (gpEnum and kc == gpEnum and isGp) then
+        flipLag(not active)
+    end
+end)
+
+updateKbLabels()
